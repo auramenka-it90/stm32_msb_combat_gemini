@@ -1,0 +1,15 @@
+/Debug/*.*
+/Debug/**
+/Release/*.*
+/Release/**
+*.o
+*.ko
+*.obj
+*.elf
+*.mk
+*.launch
+*.d
+*.su
+
+.settings/
+*.launch
