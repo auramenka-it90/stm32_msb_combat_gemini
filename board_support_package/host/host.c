@@ -53,6 +53,12 @@ static uint8_t             host_rx_ring[HOST_RX_RING_SIZE];
 static volatile uint32_t   host_rx_wr = 0U;   /* moved by ISR only */
 static volatile uint32_t   host_rx_rd = 0U;   /* moved by task only */
 
+/* Consumer cursor into the CIRCULAR DMA buffer (HAL_UARTEx_ReceiveToIdle_DMA).
+   DMA RX never stops: HAL fires RxEventCallback at Half, Full and Idle with
+   the absolute write position; we drain [old_pos..new_pos) with wrap.
+   No re-arm from ISR => no __HAL_LOCK race with tasks and no dead windows. */
+static volatile uint16_t   host_dma_old_pos = 0U;
+
 /* ========================================================================= */
 /*  PRIVATE PROTOCOL HELPER FUNCTIONS                                        */
 /* ========================================================================= */
@@ -193,11 +199,14 @@ bool	host_uart_init(UART_HandleTypeDef *huart){
 }
 
 //-----------------------------------------------------------------------------
-// Arms DMA reception in ReceiveToIdle mode
+// Arms circular DMA reception in ReceiveToIdle mode. Only call when the
+// driver is idle (RxState READY) - re-arming while BUSY is the race we kill.
 //-----------------------------------------------------------------------------
 void	host_uart_start_receive(void){
-	HAL_UARTEx_ReceiveToIdle_DMA(host_ctx.huart, host_rx_buf, HOST_RX_BUF_SIZE);
-	__HAL_DMA_DISABLE_IT(host_ctx.huart->hdmarx, DMA_IT_HT);
+	host_dma_old_pos = 0U;
+	(void)HAL_UARTEx_ReceiveToIdle_DMA(host_ctx.huart, host_rx_buf, HOST_RX_BUF_SIZE);
+	/* HT IT stays ENABLED: in circular mode Half/Full/Idle events are the
+	   polling points that advance the delta cursor, not stop conditions. */
 }
 
 //-----------------------------------------------------------------------------
@@ -247,22 +256,44 @@ void	host_uart_tx_complete_handler(UART_HandleTypeDef *huart){
 }
 
 //-----------------------------------------------------------------------------
-// UART ISR body: queue raw bytes into the SPSC ring, re-arm DMA reception.
-// No parsing, no FPGA access, no OS calls here (FreeRTOS ISR rules).
+// Push a DMA buffer slice into the SPSC ring; counts drops when full.
+//-----------------------------------------------------------------------------
+static void	host_rx_ring_push(const uint8_t *src, uint16_t len){
+	for(uint16_t i = 0; i < len; i++){
+		if((host_rx_wr - host_rx_rd) < HOST_RX_RING_SIZE){
+			host_rx_ring[host_rx_wr & (HOST_RX_RING_SIZE - 1U)] = src[i];
+			host_rx_wr++;
+		} else {
+			host_stats.rx_drop++;   /* consumer stalled: byte lost */
+		}
+	}
+}
+
+//-----------------------------------------------------------------------------
+// UART ISR body: delta drain of the CIRCULAR DMA buffer into the SPSC ring.
+// Size from HAL is the absolute DMA write position (Half/Full/Idle events).
+// No re-arm here (reception never stops), no parsing, no FPGA access,
+// no OS calls beyond ISR-safe semaphore release (FreeRTOS ISR rules).
 //-----------------------------------------------------------------------------
 void	host_uart_rx_event_handler(UART_HandleTypeDef *huart, uint16_t Size){
 	if(huart == host_ctx.huart){
-		for(uint16_t i = 0; i < Size; i++){
-			if((host_rx_wr - host_rx_rd) < HOST_RX_RING_SIZE){
-				host_rx_ring[host_rx_wr & (HOST_RX_RING_SIZE - 1U)] = host_rx_buf[i];
-				host_rx_wr++;
+		uint16_t pos   = (Size > HOST_RX_BUF_SIZE) ? HOST_RX_BUF_SIZE : Size;
+		uint16_t old   = host_dma_old_pos;
+
+		if(pos != old){
+			if(pos > old){
+				host_rx_ring_push(&host_rx_buf[old], (uint16_t)(pos - old));
 			} else {
-				host_stats.rx_drop++;   /* consumer stalled >80 ms: byte lost */
+				/* buffer wrap (Full event or idle right after wrap) */
+				host_rx_ring_push(&host_rx_buf[old], (uint16_t)(HOST_RX_BUF_SIZE - old));
+				if(pos > 0U){
+					host_rx_ring_push(&host_rx_buf[0], pos);
+				}
 			}
+			host_dma_old_pos = pos;
+			/* Wake the consumer task immediately (ISR-safe in CMSIS-RTOS2) */
+			osSemaphoreRelease(host_ctx.rx_sem);
 		}
-		host_uart_start_receive();
-		/* Wake the consumer task immediately (ISR-safe in CMSIS-RTOS2) */
-		osSemaphoreRelease(host_ctx.rx_sem);
 	}
 }
 
