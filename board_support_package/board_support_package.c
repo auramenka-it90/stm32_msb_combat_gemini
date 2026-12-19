@@ -14,6 +14,7 @@
 #include "fcs.h"
 #include "host.h"
 #include "configuration.h"
+#include <math.h>  /* For expf() in filter coefficient calculation */
 
 /* Global diagnostic status register */
 uint32_t test_hardware_result = _B_TEST_HARDWARE_SUCCESS_;
@@ -43,6 +44,27 @@ float cpu_temperature = 0.0f;
 #define TEMP_ERROR_VALUE     (-999.0f)
 #define TEMP_AVG_PAIRS       8U       /* Number of (VREFINT, TEMP) pairs averaged per call */
 #define TEMP_CONV_TIMEOUT_MS 10U
+
+/* ========================================================================= */
+/*              LOW PASS FILTER CONFIGURATION MACROS                         */
+/* ========================================================================= */
+/*
+ * Filter parameters (modify these to change filter behavior):
+ * - TEMP_FILTER_DT_MS:     Sampling period in milliseconds (call period)
+ * - TEMP_FILTER_TAU_MS:    Time constant in milliseconds (tau = RC for analog RC filter)
+ *
+ * The filter coefficient alpha is calculated automatically at runtime:
+ *   alpha = 1 - exp(-dt/tau)
+ *
+ * Step response characteristics:
+ *   - 63.2% of final value reached in tau seconds
+ *   - 95%  of final value reached in 3*tau seconds
+ *   - 99.3% of final value reached in 5*tau seconds
+ *
+ * Example: dt=100ms, tau=1000ms → alpha ≈ 0.09516
+ */
+#define TEMP_FILTER_DT_MS    100U     /* Sampling period: 100 ms (10 Hz) */
+#define TEMP_FILTER_TAU_MS   5000U    /* Time constant: 1000 ms (1 second) */
 
 /* ========================================================================= */
 /*  SYSTEM HARDWARE INITIALIZATION & POST                                    */
@@ -135,9 +157,6 @@ bool	get_rcc_csr(void){
 }
 
 // System reset wrapper
-/*void	bsp_system_reset(void){
-	HAL_NVIC_SystemReset();
-}*/
 void	bsp_system_reset(void){
 	__disable_irq();
 	__DSB();
@@ -198,9 +217,15 @@ static uint8_t ADC_Internal_Convert(uint32_t channel, uint16_t *value){
 static float Read_Temperature_Enhanced(void){
 	static uint8_t ts_ready = 0U;
 	static uint16_t cal1 = 0xFFFFU, cal2 = 0xFFFFU, vref_cal = 0xFFFFU;
+
+	/* Low Pass Filter State Variables */
+	static float temp_filt_val = 0.0f;
+	static float temp_filt_alpha = 0.0f;
+	static uint8_t temp_filt_init = 0U;
+
 	uint32_t vref_sum = 0, temp_sum = 0;
 	uint32_t vref_avg, temp_avg;
-	float v_c1, v_c2, temp;
+	float v_c1, v_c2, temp_raw;
 	uint16_t raw;
 	uint8_t good = 0U;
 	uint8_t ok = 1U;
@@ -233,6 +258,10 @@ static float Read_Temperature_Enhanced(void){
 		cal1 = *TEMPSENSOR_CAL1_ADDR;
 		cal2 = *TEMPSENSOR_CAL2_ADDR;
 		vref_cal = *VREFINT_CAL_ADDR;
+
+		/* Calculate filter coefficient once at startup */
+		temp_filt_alpha = 1.0f - expf(-(float)TEMP_FILTER_DT_MS / (float)TEMP_FILTER_TAU_MS);
+
 		ts_ready = 1U;
 	}
 
@@ -261,6 +290,10 @@ static float Read_Temperature_Enhanced(void){
 	temp_avg = (good != 0U) ? (temp_sum / good) : 0U;
 
 	if((ok == 0U) || (good == 0U) || (vref_avg == 0U)){
+		/* ADC Error Handling:
+		   Reset filter initialization so next valid read starts fresh.
+		   Return error value immediately. */
+		temp_filt_init = 0U;
 		cpu_temperature = TEMP_ERROR_VALUE;
 		return cpu_temperature;
 	}
@@ -283,17 +316,27 @@ static float Read_Temperature_Enhanced(void){
 	v_c2 = 3.3f * (float)cal2 / ADC_FULL_SCALE;  /* Sensor voltage at 110 C */
 
 	if((cal1 != 0xFFFFU) && (cal2 != 0xFFFFU) && (cal1 != cal2)){
-		temp = 30.0f + ((adc_voltage - v_c1) * (110.0f - 30.0f) / (v_c2 - v_c1));
+		temp_raw = 30.0f + ((adc_voltage - v_c1) * (110.0f - 30.0f) / (v_c2 - v_c1));
 	} else {
 		/* Corrupted factory calibration -> datasheet typical values:
 		   V25 = 0.76 V, average slope 2.5 mV/degC (DS8623 Table 71) */
-		temp = 25.0f + ((adc_voltage - 0.76f) / 0.0025f);
+		temp_raw = 25.0f + ((adc_voltage - 0.76f) / 0.0025f);
 	}
 
-	cpu_temperature = temp;
+	/* 4. Apply Low Pass Filter (1st Order Exponential Moving Average) */
+	if(temp_filt_init == 0U){
+		/* First valid sample: Initialize filter to current raw value
+		   to avoid long ramp-up from 0 or previous invalid state */
+		temp_filt_val = temp_raw;
+		temp_filt_init = 1U;
+	} else {
+		/* Recursive filter: y[n] = y[n-1] + alpha * (x[n] - y[n-1]) */
+		temp_filt_val += temp_filt_alpha * (temp_raw - temp_filt_val);
+	}
+
+	cpu_temperature = temp_filt_val;
 	return cpu_temperature;
 }
-
 
 /**
  * @brief  Simple wrapper for backward compatibility.
