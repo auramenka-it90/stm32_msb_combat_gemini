@@ -1,0 +1,18 @@
+# Vendored / generated code — not edited in this project
+/Drivers/
+/Middlewares/
+
+# Build output (created by STM32CubeIDE, not in git)
+/Debug/
+/Release/
+
+# IDE and tool metadata
+/.settings/
+/.metadata/
+*.o
+*.d
+*.elf
+*.map
+*.bin
+*.hex
+*.launch
