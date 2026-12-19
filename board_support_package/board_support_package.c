@@ -14,7 +14,6 @@
 #include "fcs.h"
 #include "host.h"
 #include "configuration.h"
-#include <math.h>  /* For expf() in filter coefficient calculation */
 
 /* Global diagnostic status register */
 uint32_t test_hardware_result = _B_TEST_HARDWARE_SUCCESS_;
@@ -49,22 +48,33 @@ float cpu_temperature = 0.0f;
 /*              LOW PASS FILTER CONFIGURATION MACROS                         */
 /* ========================================================================= */
 /*
- * Filter parameters (modify these to change filter behavior):
- * - TEMP_FILTER_DT_MS:     Sampling period in milliseconds (call period)
- * - TEMP_FILTER_TAU_MS:    Time constant in milliseconds (tau = RC for analog RC filter)
+ * First order low pass filter (exponential moving average):
+ *   y[n] = y[n-1] + alpha * (x[n] - y[n-1])
  *
- * The filter coefficient alpha is calculated automatically at runtime:
- *   alpha = 1 - exp(-dt/tau)
+ * alpha = dt / (tau + dt) is used instead of the exact 1 - exp(-dt/tau), so
+ * no libm is linked and the equivalent time constant of the discrete filter,
+ *   tau_eff = dt * (1 - alpha) / alpha,
+ * equals TEMP_FILTER_TAU_MS exactly. Deviation from the exact RC response is
+ * ~1% at dt/tau = 0.02 and ~4.5% at dt/tau = 0.1: keep dt/tau <= 0.1.
+ * Both macro operands are integer literals, so GCC folds alpha at compile
+ * time; the recursion costs one float multiply-add per call.
  *
  * Step response characteristics:
- *   - 63.2% of final value reached in tau seconds
- *   - 95%  of final value reached in 3*tau seconds
- *   - 99.3% of final value reached in 5*tau seconds
+ *   - 63.2% of final value reached in tau
+ *   - 95%   of final value reached in 3*tau
+ *   - 99.3% of final value reached in 5*tau
  *
- * Example: dt=100ms, tau=1000ms → alpha ≈ 0.09516
+ * With dt = 100 ms and tau = 2000 ms: alpha = 0.0476190, 63.2% of a step
+ * after 21 samples (2.1 s), 95% after 62 samples (6.2 s), white noise
+ * attenuated 6.4x (18x together with the 8-pair averaging above).
  */
 #define TEMP_FILTER_DT_MS    100U     /* Sampling period: 100 ms (10 Hz) */
-#define TEMP_FILTER_TAU_MS   5000U    /* Time constant: 1000 ms (1 second) */
+#define TEMP_FILTER_TAU_MS   2000U    /* Time constant: 2000 ms (2 seconds) */
+
+/* Filter coefficient, compile time constant. Keep in sync with the call rate
+   of StartTemperatureTask() in Core/Src/freertos.c (currently 100 ms). */
+#define TEMP_FILTER_ALPHA    ((float)TEMP_FILTER_DT_MS / \
+                             ((float)TEMP_FILTER_TAU_MS + (float)TEMP_FILTER_DT_MS))
 
 /* ========================================================================= */
 /*  SYSTEM HARDWARE INITIALIZATION & POST                                    */
@@ -220,7 +230,6 @@ static float Read_Temperature_Enhanced(void){
 
 	/* Low Pass Filter State Variables */
 	static float temp_filt_val = 0.0f;
-	static float temp_filt_alpha = 0.0f;
 	static uint8_t temp_filt_init = 0U;
 
 	uint32_t vref_sum = 0, temp_sum = 0;
@@ -258,9 +267,6 @@ static float Read_Temperature_Enhanced(void){
 		cal1 = *TEMPSENSOR_CAL1_ADDR;
 		cal2 = *TEMPSENSOR_CAL2_ADDR;
 		vref_cal = *VREFINT_CAL_ADDR;
-
-		/* Calculate filter coefficient once at startup */
-		temp_filt_alpha = 1.0f - expf(-(float)TEMP_FILTER_DT_MS / (float)TEMP_FILTER_TAU_MS);
 
 		ts_ready = 1U;
 	}
@@ -331,7 +337,7 @@ static float Read_Temperature_Enhanced(void){
 		temp_filt_init = 1U;
 	} else {
 		/* Recursive filter: y[n] = y[n-1] + alpha * (x[n] - y[n-1]) */
-		temp_filt_val += temp_filt_alpha * (temp_raw - temp_filt_val);
+		temp_filt_val += TEMP_FILTER_ALPHA * (temp_raw - temp_filt_val);
 	}
 
 	cpu_temperature = temp_filt_val;
