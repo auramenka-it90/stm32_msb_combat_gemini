@@ -43,7 +43,7 @@ SIGNALS_BEGIN(DSPA_SIGNALS_NAME)
 
 		/* --- CONFIGURATION & PASSPORT SUBTREE --- */
 		_STRING_R_	("Config (Sector 7)", sCFG, &sDEV),
-			_U64_R_ ("Serial number",           dev_cfg.item.serial, &sCFG),
+			_U64_RW_ ("Serial number",           dev_cfg.item.serial, &sCFG),
 			_BOOL_RW_("RS-485 MUX (0=P1, 1=P2)",dev_cfg.item.uart_mux, &sCFG),
 			_BYTE_RW_("Latch period [ms]",      dev_cfg.item.latch_period_ms, &sCFG),
 			_U16_RW_("Inv Mask 1 (11..26)",     dev_cfg.item.fcs_inv_1, &sCFG),

@@ -73,7 +73,7 @@ osThreadId_t TemperatureTaskHandle;
 const osThreadAttr_t TemperatureTask_attributes = {
   .name = "TemperatureTask",
   .stack_size = 1024 * 4,
-  .priority = (osPriority_t) osPriorityLow,
+  .priority = (osPriority_t) osPriorityNormal,//osPriorityLow,
 };
 
 /* Private function prototypes -----------------------------------------------*/
@@ -228,6 +228,13 @@ void StartTemperatureTask(void *argument)
 		Read_Temperature();
 
 		last_wake_time += (100U * osKernelGetTickFreq()) / 1000U;
+
+		/* Guard against burst catch-up if a long stall (e.g. Flash write)
+		   pushed current tick past last_wake_time (wrap-safe signed delta). */
+		if ((osKernelGetTickCount() - last_wake_time) < (1UL << 31)) {
+			last_wake_time = osKernelGetTickCount() + (100U * osKernelGetTickFreq()) / 1000U;
+		}
+
 		osDelayUntil(last_wake_time);
 	}
   /* USER CODE END StartTemperatureTask */
@@ -237,4 +244,3 @@ void StartTemperatureTask(void *argument)
 /* USER CODE BEGIN Application */
 
 /* USER CODE END Application */
-
