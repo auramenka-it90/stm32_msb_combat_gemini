@@ -34,7 +34,7 @@ extern "C" {
 #define MSB_CRC_POLYNOMIAL     0x1021U
 #define MSB_CRC_INIT           0xFFFFU
 
-#define HOST_RX_BUF_SIZE       128U   // Size of double packet receive DMA buffer
+#define HOST_RX_BUF_SIZE       1024U  // Circular DMA receive buffer: 44 ms of 921600 traffic, survives task stalls (config save etc.)
 #define HOST_TX_BUF_SIZE       128U   // Size of thread-safe transmit DMA buffer
 
 /* ========================================================================= */

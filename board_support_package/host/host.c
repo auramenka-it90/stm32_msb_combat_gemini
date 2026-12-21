@@ -338,10 +338,13 @@ void	host_rx_guard(void){
 //-----------------------------------------------------------------------------
 void	host_uart_error_handler(UART_HandleTypeDef *huart){
 	if(huart == host_ctx.huart){
-		HAL_UART_DMAStop(huart);
+		/* RX-only abort: an ORE/noise burst on receive must NOT kill an
+		   in-flight TX transfer, and tx_sem must stay held - the TC interrupt
+		   of the live transmitter releases it. HAL_UART_AbortReceive stops
+		   only the RX DMA stream (DMAR + hdmarx), UART TX is untouched. */
+		HAL_UART_AbortReceive(huart);
 		__HAL_UART_CLEAR_OREFLAG(huart);
-		osSemaphoreRelease(host_ctx.tx_sem);
-		host_uart_start_receive();
+		host_uart_start_receive();  /* resets host_dma_old_pos */
 	}
 }
 

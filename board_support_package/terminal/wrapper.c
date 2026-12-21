@@ -338,8 +338,14 @@ static	void	com_send_cplt(void * s){
 
 static	void	com_error_cplt(void * s){
 	Uart_ctrl_t *uctrl=	s;
-	t_wrapper* w=	(t_wrapper*)(uctrl->wrapper);
+	t_wrapper* w=	(t_wrapper*)(uctrl->wrapper);	/* used by SET_INITIAL_STATE macro */
 
+	/* HAL calls ErrorCallback instead of TxCpltCallback on an aborted
+	   transfer: com_send()'s DE assertion and RE disable would never be
+	   undone, locking the RS-485 pair and killing the terminal until
+	   power cycle. Restore the direction pin and receiver here. */
+	ten(false);
+	SET_BIT(uctrl->huart->Instance->CR1, USART_CR1_RE);
 	com_start_receive(uctrl);
 	SET_INITIAL_STATE(uctrl);
 }
